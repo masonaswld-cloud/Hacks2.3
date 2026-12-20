@@ -15,11 +15,10 @@ const PRESENCE_API =
 const userCache = new Map();
 const resultCache = new Map();
 
-let lastPresenceRequest = 0;
-let activeLookups = new Map();
-
-const CACHE_TIME = 60 * 1000;
 const USER_CACHE_TIME = 10 * 60 * 1000;
+const RESULT_CACHE_TIME = 60 * 1000;
+
+let lastPresenceRequest = 0;
 const REQUEST_INTERVAL = 2000;
 
 async function robloxRequest(url, options = {}) {
@@ -36,7 +35,6 @@ async function robloxRequest(url, options = {}) {
   const text = await response.text();
 
   let data;
-
   try {
     data = JSON.parse(text);
   } catch {
@@ -53,7 +51,7 @@ async function robloxRequest(url, options = {}) {
   return data;
 }
 
-async function getUserId(username) {
+async function getUser(username) {
   const key = username.toLowerCase();
   const cached = userCache.get(key);
 
@@ -69,47 +67,60 @@ async function getUserId(username) {
     })
   });
 
-  if (!data.data || !data.data.length) {
-    return null;
+  const user = data.data?.[0] || null;
+
+  if (user) {
+    userCache.set(key, {
+      user,
+      time: Date.now()
+    });
   }
-
-  const user = data.data[0];
-
-  userCache.set(key, {
-    user,
-    time: Date.now()
-  });
 
   return user;
 }
 
 async function getPresence(userId) {
-  const now = Date.now();
+  const wait = Date.now() - lastPresenceRequest;
 
-  if (now - lastPresenceRequest < REQUEST_INTERVAL) {
-    const error = new Error("Please wait before another lookup.");
-    error.status = 429;
-    throw error;
+  if (wait < REQUEST_INTERVAL) {
+    return {
+      available: false,
+      reason: "RATE_LIMITED"
+    };
   }
 
-  lastPresenceRequest = now;
+  lastPresenceRequest = Date.now();
 
-  const data = await robloxRequest(PRESENCE_API, {
-    method: "POST",
-    body: JSON.stringify({
-      userIds: [Number(userId)]
-    })
-  });
+  try {
+    const data = await robloxRequest(PRESENCE_API, {
+      method: "POST",
+      body: JSON.stringify({
+        userIds: [Number(userId)]
+      })
+    });
 
-  return data.userPresences?.[0] || null;
+    return {
+      available: true,
+      presence: data.userPresences?.[0] || null
+    };
+  } catch (error) {
+    return {
+      available: false,
+      reason: error.status === 401
+        ? "AUTHENTICATION_REQUIRED"
+        : error.status === 429
+          ? "RATE_LIMITED"
+          : "PRESENCE_UNAVAILABLE"
+    };
+  }
 }
 
 function getStatus(type) {
   const statuses = {
     0: "OFFLINE",
     1: "ONLINE",
-    2: "IN GAME",
-    3: "IN STUDIO"
+    2: "ONLINE",
+    3: "ONLINE"
   };
 
   return statuses[type] || "UNKNOWN";
@@ -118,14 +129,14 @@ function getStatus(type) {
 app.get("/", (req, res) => {
   res.json({
     name: "NTR MM2 Finder",
-    version: "4.0.0",
+    version: "5.0.0",
     status: "online",
     features: [
-      "Username lookup",
-      "Online status",
-      "Game presence",
-      "MM2 detection",
-      "Public join information"
+      "Roblox username lookup",
+      "Player ID",
+      "Presence status when available",
+      "MM2 detection when available",
+      "Public server join link when available"
     ]
   });
 });
@@ -134,126 +145,118 @@ app.get("/health", (req, res) => {
   res.json({
     success: true,
     status: "online",
-    version: "4.0.0"
+    version: "5.0.0"
   });
 });
 
 app.get("/lookup", async (req, res) => {
   const username = String(req.query.username || "").trim();
 
-  if (!username || username.length > 20) {
+  if (!/^[a-zA-Z0-9_]{3,20}$/.test(username)) {
     return res.status(400).json({
       success: false,
       error: "Enter a valid Roblox username."
     });
   }
 
-  const cacheKey = username.toLowerCase();
-  const cached = resultCache.get(cacheKey);
+  const key = username.toLowerCase();
+  const cached = resultCache.get(key);
 
-  if (cached && Date.now() - cached.time < CACHE_TIME) {
+  if (cached && Date.now() - cached.time < RESULT_CACHE_TIME) {
     return res.json({
       ...cached.result,
       cached: true
     });
   }
 
-  if (activeLookups.has(cacheKey)) {
-    try {
-      return res.json(await activeLookups.get(cacheKey));
-    } catch (error) {
-      return res.status(error.status || 500).json({
-        success: false,
-        error: error.message
-      });
-    }
-  }
-
-  const lookup = (async () => {
-    const user = await getUserId(username);
+  try {
+    const user = await getUser(username);
 
     if (!user) {
-      return {
+      return res.status(404).json({
         success: false,
         error: "Roblox username not found."
-      };
+      });
     }
 
-    const presence = await getPresence(user.id);
-
-    if (!presence) {
-      return {
-        success: true,
-        player: {
-          username: user.name,
-          displayName: user.displayName,
-          userId: user.id
-        },
-        status: "UNKNOWN",
-        message: "Roblox returned no presence information."
-      };
-    }
-
-    const inGame = presence.userPresenceType === 2;
-
-    const isMM2 =
-      inGame &&
-      (
-        Number(presence.rootPlaceId) === MM2_PLACE_ID ||
-        Number(presence.placeId) === MM2_PLACE_ID
-      );
-
-    const serverId = isMM2
-      ? presence.gameId
-      : null;
-
-    return {
+    const result = {
       success: true,
 
       player: {
         username: user.name,
         displayName: user.displayName,
-        userId: user.id
+        userId: user.id,
+        profileUrl: `https://www.roblox.com/users/${user.id}/profile`
       },
 
-      status: getStatus(presence.userPresenceType),
-
-      presence: {
-        lastLocation: presence.lastLocation || null,
-        placeId: presence.placeId || null,
-        rootPlaceId: presence.rootPlaceId || null
-      },
+      status: "UNKNOWN",
 
       mm2: {
-        playing: isMM2,
-        serverFound: Boolean(serverId),
-        serverId: serverId || null,
-        joinUrl: serverId
-          ? `https://www.roblox.com/games/start?placeId=${MM2_PLACE_ID}&gameInstanceId=${encodeURIComponent(serverId)}`
-          : null
+        playing: null,
+        serverFound: false,
+        serverId: null,
+        joinUrl: null
       },
 
-      message: isMM2
-        ? serverId
-          ? "MM2 server information available."
-          : "Playing MM2, but server information is hidden."
-        : inGame
-          ? "Playing another Roblox experience."
-          : "Not currently in a game."
+      presenceAvailable: false,
+      message: "Player found. Presence has not been verified."
     };
-  })();
 
-  activeLookups.set(cacheKey, lookup);
+    const presenceResult = await getPresence(user.id);
 
-  try {
-    const result = await lookup;
+    if (presenceResult.available) {
+      const presence = presenceResult.presence;
 
-    if (result.success) {
-      resultCache.set(cacheKey, {
-        result,
-        time: Date.now()
-      });
+      result.presenceAvailable = true;
+
+      if (presence) {
+        result.status = getStatus(
+          presence.userPresenceType
+        );
+
+        const inGame = presence.userPresenceType === 2;
+
+        const isMM2 =
+          inGame &&
+          (
+            Number(presence.rootPlaceId) === MM2_PLACE_ID ||
+            Number(presence.placeId) === MM2_PLACE_ID
+          );
+
+        const serverId = isMM2
+          ? presence.gameId
+          : null;
+
+        result.mm2 = {
+          playing: isMM2,
+          serverFound: Boolean(serverId),
+          serverId: serverId || null,
+          joinUrl: serverId
+            ? `https://www.roblox.com/games/start?placeId=${MM2_PLACE_ID}&gameInstanceId=${encodeURIComponent(serverId)}`
+            : null
+        };
+
+        result.message = isMM2
+          ? serverId
+            ? "MM2 server information found."
+            : "Playing MM2, but server information unavailable."
+          : inGame
+            ? "Playing another Roblox experience."
+            : result.status === "OFFLINE"
+              ? "Player is offline."
+              : "Player is online.";
+      } else {
+        result.message = "Roblox returned no presence information.";
+      }
+    } else {
+      result.presenceReason = presenceResult.reason;
+      result.message = "Player found, but Roblox presence is unavailable.";
     }
+
+    resultCache.set(key, {
+      result,
+      time: Date.now()
+    });
 
     return res.json(result);
 
@@ -261,15 +264,11 @@ app.get("/lookup", async (req, res) => {
     return res.status(error.status || 500).json({
       success: false,
       error: error.message,
-      robloxStatus: error.status || null,
       details: error.details || null
     });
-
-  } finally {
-    activeLookups.delete(cacheKey);
   }
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log("NTR MM2 Finder v4.0 online");
+  console.log("NTR MM2 Finder v5.0 online");
 });
