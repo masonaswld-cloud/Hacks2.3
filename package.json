@@ -1,7 +1,8 @@
 
 {
-  "name": "void-mm2-player-api",
+  "name": "ntr-mm2-finder",
   "version": "1.0.0",
+  "description": "NTR MM2 Server Finder API",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
